@@ -4,12 +4,10 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import joblib
-
 from huggingface_hub import hf_hub_download
 
-
 # =====================================================
-# 1. PAGE CONFIGURATION
+# PAGE CONFIGURATION
 # =====================================================
 
 st.set_page_config(
@@ -18,60 +16,17 @@ st.set_page_config(
     layout="wide"
 )
 
-
-# =====================================================
-# 2. CUSTOM CSS
-# =====================================================
-
-st.markdown("""
-<style>
-
-.main {
-    background-color: #f7f8fc;
-}
-
-.title {
-    text-align: center;
-    color: #243b55;
-    font-size: 38px;
-    font-weight: bold;
-}
-
-.subtitle {
-    text-align: center;
-    color: #52616b;
-    font-size: 17px;
-}
-
-</style>
-""", unsafe_allow_html=True)
-
-
-# =====================================================
-# 3. HEADER
-# =====================================================
-
+st.title("📚 Book Recommendation System")
 st.markdown(
-    '<div class="title">📚 Book Recommendation System</div>',
-    unsafe_allow_html=True
+    "Discover your next favourite book with personalized recommendations."
 )
 
-st.markdown(
-    '<div class="subtitle">'
-    'Discover your next favourite book with personalized recommendations'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-st.divider()
-
-
 # =====================================================
-# 4. DOWNLOAD AND LOAD TRAINED MODEL
+# LOAD MODEL
 # =====================================================
 
 @st.cache_resource
-def load_artifacts():
+def load_model():
 
     model_path = hf_hub_download(
         repo_id="bhanuprakash227/book-recommendation-model",
@@ -79,356 +34,429 @@ def load_artifacts():
         repo_type="model"
     )
 
-    artifacts = joblib.load(model_path)
-
-    return artifacts
+    return joblib.load(model_path)
 
 
 try:
+    data = load_model()
 
-    with st.spinner("Loading recommendation model..."):
+    item_indices = data["item_indices"]
+    item_distances = data["item_distances"]
+    idx_to_book = data["idx_to_book"]
 
-        artifacts = load_artifacts()
+    books_metadata = data["books_metadata"].copy()
+    age_book_stats = data["age_book_stats"].copy()
 
 except Exception as e:
-
-    st.error("Unable to load the recommendation model.")
-
-    st.exception(e)
-
+    st.error(f"Error loading recommendation model: {e}")
     st.stop()
 
 
 # =====================================================
-# 5. LOAD MODEL COMPONENTS
+# PREPARE BOOK DATA
 # =====================================================
 
-try:
+books_metadata["ISBN"] = (
+    books_metadata["ISBN"].astype(str)
+)
 
-    user_to_idx = artifacts["user_to_idx"]
+books_metadata = books_metadata.drop_duplicates(
+    subset="ISBN"
+)
 
-    idx_to_book = artifacts["idx_to_book"]
+books_metadata = books_metadata.fillna({
+    "Book-Title": "Unknown Title",
+    "Book-Author": "Unknown Author",
+    "Image-URL-M": "",
+    "Genre": "General Fiction",
+    "Average_Rating": 0,
+    "Rating_Count": 0
+})
 
-    item_indices = artifacts["item_indices"]
+books_metadata["Average_Rating"] = pd.to_numeric(
+    books_metadata["Average_Rating"],
+    errors="coerce"
+).fillna(0)
 
-    item_distances = artifacts["item_distances"]
+books_metadata["Rating_Count"] = pd.to_numeric(
+    books_metadata["Rating_Count"],
+    errors="coerce"
+).fillna(0)
 
-    train_matrix = artifacts["train_matrix"]
+book_details = books_metadata.set_index(
+    "ISBN"
+).to_dict("index")
 
-    book_lookup = artifacts["book_lookup"]
 
-    popular_books = artifacts["popular_books"]
+# Convert index-to-book mapping into book-to-index mapping
+if isinstance(idx_to_book, dict):
 
-    train_data = artifacts["train_data"]
+    book_to_idx = {
+        str(isbn): int(index)
+        for index, isbn in idx_to_book.items()
+    }
 
-except KeyError as e:
+else:
 
-    st.error(f"Missing model component: {e}")
-
-    st.stop()
+    book_to_idx = {
+        str(isbn): index
+        for index, isbn in enumerate(idx_to_book)
+    }
 
 
 # =====================================================
-# 6. PREPARE BOOK LOOKUP
+# FILTER OPTIONS
 # =====================================================
 
-book_lookup = book_lookup.copy()
+st.subheader("🔍 Choose Your Preferences")
 
-# Handle ISBN stored as index instead of column
-if "ISBN" not in book_lookup.columns:
+col1, col2 = st.columns(2)
 
-    if book_lookup.index.name == "ISBN":
+with col1:
 
-        book_lookup = book_lookup.reset_index()
+    available_books = books_metadata["ISBN"].tolist()
 
-    else:
+    def book_label(isbn):
 
-        book_lookup = book_lookup.reset_index()
+        details = book_details.get(isbn, {})
 
-        book_lookup.rename(
-            columns={"index": "ISBN"},
-            inplace=True
-        )
+        title = details.get("Book-Title", "Unknown")
+        author = details.get("Book-Author", "Unknown")
 
+        return f"{title} — {author}"
 
-# Convert ISBN to string
-book_lookup["ISBN"] = book_lookup["ISBN"].astype(str)
+    selected_books = st.multiselect(
+        "📖 Select your favourite books",
+        options=available_books,
+        format_func=book_label,
+        placeholder="Search and select books..."
+    )
 
-# Remove duplicate ISBN records
-book_lookup = book_lookup.drop_duplicates("ISBN")
+    genre_options = [
+        "All Genres"
+    ] + sorted(
+        books_metadata["Genre"].dropna().unique().tolist()
+    )
 
-# Create ISBN-to-book-details dictionary
-book_details = (
-    book_lookup
-    .set_index("ISBN")
-    .to_dict("index")
+    selected_genre = st.selectbox(
+        "📚 Select Genre",
+        genre_options
+    )
+
+with col2:
+
+    minimum_rating = st.slider(
+        "⭐ Minimum Average Book Rating",
+        min_value=0.0,
+        max_value=10.0,
+        value=6.0,
+        step=0.5
+    )
+
+    age_options = [
+        "All Age Groups",
+        "Under 13",
+        "13–17",
+        "18–25",
+        "26–40",
+        "41–60",
+        "Above 60"
+    ]
+
+    selected_age = st.selectbox(
+        "👥 Select Age Group",
+        age_options
+    )
+
+number_of_recommendations = st.slider(
+    "Number of Recommendations",
+    min_value=5,
+    max_value=20,
+    value=10
+)
+
+st.caption(
+    "Genre labels are approximate classifications. "
+    "Age-group preferences are estimated from readers' ratings."
 )
 
 
 # =====================================================
-# 7. PERSONALIZED RECOMMENDATIONS
-# ITEM-BASED COLLABORATIVE FILTERING
+# RECOMMENDATION FUNCTION
 # =====================================================
 
-def recommend_books(user_id, n_recommendations=10):
+def recommend_books(
+    selected_isbns,
+    genre,
+    min_rating,
+    age_group,
+    n=10
+):
 
-    # Check whether user exists
-    if user_id not in user_to_idx:
-
-        return pd.DataFrame()
-
-    # Get user index
-    user_idx = user_to_idx[user_id]
-
-    # Get user ratings
-    user_ratings = (
-        train_matrix[user_idx]
-        .toarray()
-        .ravel()
-    )
-
-    # Select highly rated books (rating >= 8)
-    liked_books = np.where(user_ratings >= 8)[0]
-
-    if len(liked_books) == 0:
-
-        return pd.DataFrame()
-
-    # Books already rated by user
-    seen_books = set(
-        train_data.loc[
-            train_data["User-ID"] == user_id,
-            "ISBN"
-        ].astype(str)
+    selected_isbns = set(
+        str(isbn) for isbn in selected_isbns
     )
 
     scores = {}
 
-    # Find similar books
-    for book_idx in liked_books:
+    # Find similar books from selected favourites
+    for isbn in selected_isbns:
 
-        similar_books = item_indices[book_idx]
+        book_idx = book_to_idx.get(isbn)
 
+        if book_idx is None:
+            continue
+
+        if book_idx >= len(item_indices):
+            continue
+
+        similar_indices = item_indices[book_idx]
         similarities = 1 - item_distances[book_idx]
 
         for similar_idx, similarity in zip(
-            similar_books,
+            similar_indices,
             similarities
         ):
 
-            # Skip same book and non-positive similarity
-            if similar_idx == book_idx or similarity <= 0:
-
+            if similarity <= 0:
                 continue
 
-            # Convert item index to ISBN
-            isbn = str(idx_to_book[int(similar_idx)])
-
-            # Exclude already rated books
-            if isbn in seen_books:
-
-                continue
-
-            rating = user_ratings[book_idx]
-
-            if isbn not in scores:
-
-                scores[isbn] = [0.0, 0.0]
-
-            scores[isbn][0] += similarity * rating
-
-            scores[isbn][1] += similarity
-
-    if not scores:
-
-        return pd.DataFrame()
-
-    results = []
-
-    # Calculate weighted recommendation score
-    for isbn, (weighted_score, similarity_sum) in scores.items():
-
-        if similarity_sum > 0 and isbn in book_details:
-
-            results.append({
-
-                "ISBN": isbn,
-
-                "Recommendation-Score": (
-                    weighted_score / similarity_sum
-                ),
-
-                "Book-Title": book_details[isbn].get(
-                    "Book-Title",
-                    "Unknown"
-                ),
-
-                "Book-Author": book_details[isbn].get(
-                    "Book-Author",
-                    "Unknown"
+            try:
+                recommended_isbn = str(
+                    idx_to_book[int(similar_idx)]
                 )
 
-            })
+            except (KeyError, IndexError, TypeError):
 
-    recommendations = pd.DataFrame(results)
+                try:
+                    recommended_isbn = str(
+                        idx_to_book[str(int(similar_idx))]
+                    )
+                except (KeyError, IndexError, TypeError):
+                    continue
 
-    if recommendations.empty:
+            if recommended_isbn in selected_isbns:
+                continue
 
-        return recommendations
+            scores[recommended_isbn] = (
+                scores.get(recommended_isbn, 0)
+                + float(similarity)
+            )
 
-    recommendations = recommendations.sort_values(
-        "Recommendation-Score",
-        ascending=False
+    if not scores:
+        return pd.DataFrame()
+
+    recommendations = pd.DataFrame([
+        {
+            "ISBN": isbn,
+            "Similarity_Score": score / max(
+                len(selected_isbns), 1
+            )
+        }
+        for isbn, score in scores.items()
+    ])
+
+    # Add book metadata
+    recommendations = recommendations.merge(
+        books_metadata,
+        on="ISBN",
+        how="inner"
     )
 
-    return recommendations.head(n_recommendations)
+    # Genre filter
+    if genre != "All Genres":
 
+        recommendations = recommendations[
+            recommendations["Genre"] == genre
+        ]
 
-# =====================================================
-# 8. POPULARITY-BASED RECOMMENDATIONS
-# =====================================================
-
-def recommend_popular_books(user_id, n_recommendations=10):
-
-    # Get books already rated by user
-    seen_books = set(
-        train_data.loc[
-            train_data["User-ID"] == user_id,
-            "ISBN"
-        ].astype(str)
-    )
-
-    results = popular_books.copy()
-
-    results["ISBN"] = results["ISBN"].astype(str)
-
-    # Exclude previously rated books
-    results = results[
-        ~results["ISBN"].isin(seen_books)
+    # Minimum average rating filter
+    recommendations = recommendations[
+        recommendations["Average_Rating"] >= min_rating
     ]
 
-    return results.head(n_recommendations)
+    # Age group rating information
+    if age_group != "All Age Groups":
 
+        age_data = age_book_stats[
+            age_book_stats["Age_Group"] == age_group
+        ][
+            ["ISBN", "Age_Average_Rating", "Age_Rating_Count"]
+        ].copy()
 
-# =====================================================
-# 9. HYBRID RECOMMENDATION FUNCTION
-# =====================================================
+        recommendations = recommendations.merge(
+            age_data,
+            on="ISBN",
+            how="left"
+        )
 
-def get_recommendations(user_id, n_recommendations=10):
+        recommendations["Age_Average_Rating"] = (
+            recommendations["Age_Average_Rating"].fillna(0)
+        )
 
-    # First try personalized recommendations
-    personalized = recommend_books(
-        user_id,
-        n_recommendations
-    )
+        recommendations["Age_Rating_Count"] = (
+            recommendations["Age_Rating_Count"].fillna(0)
+        )
 
-    if not personalized.empty:
+        # Use age-group ratings to influence ranking
+        recommendations["Final_Score"] = (
+            0.7 * recommendations["Similarity_Score"]
+            + 0.3 * (
+                recommendations["Age_Average_Rating"] / 10
+            )
+        )
 
-        return personalized, "Personalized Recommendations"
-
-    # Otherwise use popularity-based fallback
-    popular = recommend_popular_books(
-        user_id,
-        n_recommendations
-    )
-
-    return popular, "Popular Books"
-
-
-# =====================================================
-# 10. USER INPUT
-# =====================================================
-
-st.subheader("🔍 Find Books You'll Love")
-
-user_id_input = st.text_input(
-    "Enter your User ID",
-    placeholder="Example: 149598"
-)
-
-
-# =====================================================
-# 11. DISPLAY RECOMMENDATIONS
-# =====================================================
-
-if st.button("Get Recommendations", type="primary"):
-
-    if not user_id_input.strip().isdigit():
-
-        st.warning("Please enter a valid numeric User ID.")
+        recommendations["Age_Group_Rating"] = (
+            recommendations["Age_Average_Rating"]
+        )
 
     else:
 
-        user_id = int(user_id_input)
-
-        recommendations, recommendation_type = (
-            get_recommendations(user_id, 10)
+        recommendations["Final_Score"] = (
+            recommendations["Similarity_Score"]
         )
 
-        if recommendations.empty:
+        recommendations["Age_Group_Rating"] = np.nan
+
+    recommendations = recommendations.sort_values(
+        "Final_Score",
+        ascending=False
+    )
+
+    return recommendations.head(n).reset_index(drop=True)
+
+
+# =====================================================
+# DISPLAY RECOMMENDATIONS
+# =====================================================
+
+if st.button(
+    "✨ Recommend Books",
+    type="primary",
+    use_container_width=True
+):
+
+    if not selected_books:
+
+        st.warning(
+            "Please select at least one favourite book."
+        )
+
+    else:
+
+        with st.spinner(
+            "Finding books you may love..."
+        ):
+
+            results = recommend_books(
+                selected_books,
+                selected_genre,
+                minimum_rating,
+                selected_age,
+                number_of_recommendations
+            )
+
+        st.divider()
+
+        st.subheader("📖 Your Recommended Books")
+
+        if results.empty:
 
             st.warning(
-                "Sorry! No recommendations are available for this user."
+                "No books match all your selected filters. "
+                "Try lowering the minimum rating or selecting another genre."
             )
 
         else:
 
-            st.success(recommendation_type)
+            st.success(
+                f"Found {len(results)} recommended books!"
+            )
 
-            st.subheader("📖 Your Recommended Books")
-
-            for i, (_, book) in enumerate(
-                recommendations.iterrows(),
-                start=1
-            ):
+            for i, row in results.iterrows():
 
                 with st.container(border=True):
 
-                    title = book.get(
-                        "Book-Title",
-                        "Unknown"
+                    text_col, image_col = st.columns(
+                        [4, 1]
                     )
 
-                    author = book.get(
-                        "Book-Author",
-                        "Unknown"
-                    )
+                    with text_col:
 
-                    if pd.isna(title):
+                        st.markdown(
+                            f"### {i + 1}. {row['Book-Title']}"
+                        )
 
-                        title = "Unknown"
+                        st.write(
+                            f"**Author:** {row['Book-Author']}"
+                        )
 
-                    if pd.isna(author):
+                        st.write(
+                            f"**Genre:** {row['Genre']}"
+                        )
 
-                        author = "Unknown"
+                        st.write(
+                            f"**ISBN:** {row['ISBN']}"
+                        )
 
-                    st.markdown(f"### {i}. {title}")
+                        st.write(
+                            f"**Average Rating:** "
+                            f"{row['Average_Rating']:.2f}/10 "
+                            f"({int(row['Rating_Count'])} ratings)"
+                        )
 
-                    st.write(f"**Author:** {author}")
+                        st.write(
+                            f"**Recommendation Score:** "
+                            f"{row['Final_Score']:.3f}"
+                        )
 
-                    st.write(f"**ISBN:** {book['ISBN']}")
+                        if selected_age != "All Age Groups":
 
-                    score = book.get(
-                        "Recommendation-Score",
-                        book.get("popularity_score", None)
-                    )
+                            if row["Age_Group_Rating"] > 0:
 
-                    if score is not None and pd.notna(score):
+                                st.write(
+                                    f"**{selected_age} reader rating:** "
+                                    f"{row['Age_Group_Rating']:.2f}/10"
+                                )
 
-                        st.write(f"**Recommendation Score:** {score:.2f}")
+                            else:
+
+                                st.caption(
+                                    "Not enough age-group rating data "
+                                    "for this book."
+                                )
+
+                    with image_col:
+
+                        image_url = row["Image-URL-M"]
+
+                        if (
+                            isinstance(image_url, str)
+                            and image_url.startswith(("http://", "https://"))
+                        ):
+
+                            st.image(
+                                image_url,
+                                use_container_width=True
+                            )
+
+                        else:
+
+                            st.markdown("📕")
+                            st.caption("Cover unavailable")
 
 
 # =====================================================
-# 12. FOOTER
+# FOOTER
 # =====================================================
 
 st.divider()
 
 st.markdown(
     """
-    <div style="text-align:center; color:gray;">
-        Book Recommendation System<br>
-        Built using Python | Pandas | Scikit-learn | Streamlit
+    <div style="text-align:center;">
+        <p>📚 Book Recommendation System</p>
+        <p>Powered by Item-Based Collaborative Filtering</p>
     </div>
     """,
     unsafe_allow_html=True
