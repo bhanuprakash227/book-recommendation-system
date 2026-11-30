@@ -11,9 +11,9 @@ from PIL import Image
 from huggingface_hub import hf_hub_download
 
 
-# ==========================================
-# PAGE CONFIGURATION
-# ==========================================
+# ==================================================
+# 1. PAGE CONFIGURATION
+# ==================================================
 
 st.set_page_config(
     page_title="Book Recommendation System",
@@ -22,23 +22,25 @@ st.set_page_config(
 )
 
 
-# ==========================================
-# CONSTANTS
-# ==========================================
+# ==================================================
+# 2. CONSTANTS
+# ==================================================
 
 MIN_POPULAR_RATINGS = 10
 MIN_PERSONALIZED_RATINGS = 5
 
+HF_REPO_ID = "bhanuprakash227/book-recommendation-model"
 
-# ==========================================
-# LOAD MODEL
-# ==========================================
+
+# ==================================================
+# 3. LOAD MODEL
+# ==================================================
 
 @st.cache_resource
 def load_model():
 
     model_path = hf_hub_download(
-        repo_id="bhanuprakash227/book-recommendation-model",
+        repo_id=HF_REPO_ID,
         filename="book_recommendation_model.pkl",
         repo_type="model"
     )
@@ -47,17 +49,19 @@ def load_model():
 
 
 try:
+
     data = load_model()
 
 except Exception as e:
+
     st.error("Unable to load the recommendation model.")
     st.exception(e)
     st.stop()
 
 
-# ==========================================
-# MODEL DATA
-# ==========================================
+# ==================================================
+# 4. LOAD MODEL DATA
+# ==================================================
 
 book_to_idx = {
     str(isbn).strip(): int(index)
@@ -75,6 +79,8 @@ item_distances = data["item_distances"]
 books_metadata = data["books_metadata"].copy()
 age_book_stats = data["age_book_stats"].copy()
 
+
+# Normalize ISBN
 books_metadata["ISBN"] = (
     books_metadata["ISBN"].astype(str).str.strip()
 )
@@ -87,7 +93,8 @@ books_metadata = books_metadata.drop_duplicates(
     subset=["ISBN"]
 )
 
-# Numeric columns
+
+# Convert numeric columns
 for column in ["Average_Rating", "Rating_Count"]:
 
     books_metadata[column] = pd.to_numeric(
@@ -96,9 +103,9 @@ for column in ["Average_Rating", "Rating_Count"]:
     ).fillna(0)
 
 
-# ==========================================
-# IMPROVED GENRE CLASSIFICATION
-# ==========================================
+# ==================================================
+# 5. GENRE CLASSIFICATION
+# ==================================================
 
 def classify_genre(title):
 
@@ -121,7 +128,7 @@ def classify_genre(title):
 
         "Romance": [
             "romance", "love story", "lover",
-            "romantic", "heart"
+            "romantic"
         ],
 
         "Mystery": [
@@ -153,7 +160,7 @@ def classify_genre(title):
         "Education": [
             "textbook", "mathematics", "physics",
             "chemistry", "programming", "computer",
-            "engineering", "science"
+            "engineering"
         ]
     }
 
@@ -170,13 +177,9 @@ books_metadata["Genre"] = (
 )
 
 
-# ==========================================
-# WEIGHTED RATING
-# ==========================================
-
-# Bayesian weighted rating:
-# Prevents books with very few ratings from
-# dominating the recommendations.
+# ==================================================
+# 6. WEIGHTED RATING
+# ==================================================
 
 global_mean = books_metadata.loc[
     books_metadata["Rating_Count"] > 0,
@@ -202,9 +205,9 @@ books_metadata["Weighted_Rating"] = (
 )
 
 
-# ==========================================
-# SEARCHABLE BOOKS
-# ==========================================
+# ==================================================
+# 7. SEARCHABLE BOOKS
+# ==================================================
 
 searchable_books = books_metadata[
     books_metadata["ISBN"].isin(book_to_idx.keys())
@@ -215,9 +218,9 @@ searchable_books = searchable_books.drop_duplicates(
 )
 
 
-# ==========================================
-# SESSION STATE
-# ==========================================
+# ==================================================
+# 8. SESSION STATE
+# ==================================================
 
 if "selected_books" not in st.session_state:
     st.session_state.selected_books = []
@@ -229,21 +232,57 @@ if "recommendation_mode" not in st.session_state:
     st.session_state.recommendation_mode = None
 
 
-# ==========================================
-# BOOK COVER IMAGE LOADER
-# ==========================================
+# ==================================================
+# 9. BOOK COVER IMAGE LOADING
+# ==================================================
 
 @st.cache_data(show_spinner=False, ttl=86400)
-def fetch_book_image(url):
+def get_cover_from_isbn(isbn):
 
-    if not url or not isinstance(url, str):
-        return None
+    isbn = str(isbn).strip()
+
+    url = (
+        "https://covers.openlibrary.org/b/isbn/"
+        + isbn
+        + "-M.jpg?default=false"
+    )
 
     try:
 
         response = requests.get(
             url,
-            timeout=8,
+            timeout=12,
+            headers={
+                "User-Agent": "BookRecommendationSystem/1.0"
+            }
+        )
+
+        response.raise_for_status()
+
+        image = Image.open(
+            BytesIO(response.content)
+        ).convert("RGB")
+
+        if image.width < 50 or image.height < 50:
+            return None
+
+        return image
+
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def get_image_from_url(url):
+
+    if not url:
+        return None
+
+    try:
+
+        response = requests.get(
+            str(url),
+            timeout=10,
             headers={
                 "User-Agent": "Mozilla/5.0"
             }
@@ -255,6 +294,9 @@ def fetch_book_image(url):
             BytesIO(response.content)
         ).convert("RGB")
 
+        if image.width < 50 or image.height < 50:
+            return None
+
         return image
 
     except Exception:
@@ -263,7 +305,23 @@ def fetch_book_image(url):
 
 def display_book_cover(book):
 
-    # Try medium, large, then small cover
+    isbn = book.get("ISBN")
+
+    # First source: Open Library
+    if pd.notna(isbn):
+
+        image = get_cover_from_isbn(isbn)
+
+        if image is not None:
+
+            st.image(
+                image,
+                width=140
+            )
+
+            return
+
+    # Second source: original dataset URLs
     image_columns = [
         "Image-URL-M",
         "Image-URL-L",
@@ -274,42 +332,47 @@ def display_book_cover(book):
 
         url = book.get(column)
 
-        if pd.notna(url):
+        if pd.isna(url):
+            continue
 
-            image = fetch_book_image(str(url))
+        image = get_image_from_url(str(url).strip())
 
-            if image is not None:
+        if image is not None:
 
-                st.image(
-                    image,
-                    width=140
-                )
+            st.image(
+                image,
+                width=140
+            )
 
-                return
+            return
 
+    # Final fallback
     st.markdown(
         """
         <div style="
             width:140px;
             height:190px;
-            border:1px solid #888;
+            background:#f0f0f0;
+            border:1px solid #cccccc;
             border-radius:8px;
             display:flex;
             align-items:center;
             justify-content:center;
             text-align:center;
+            color:#555555;
             padding:10px;
         ">
-            📕<br>Cover image unavailable
+            📕<br><br>
+            Book Cover Not Available
         </div>
         """,
         unsafe_allow_html=True
     )
 
 
-# ==========================================
-# HELPER FUNCTION
-# ==========================================
+# ==================================================
+# 10. BOOK TITLE FUNCTION
+# ==================================================
 
 def get_book_title(isbn):
 
@@ -318,21 +381,23 @@ def get_book_title(isbn):
     ]
 
     if not matched.empty:
-        return str(matched.iloc[0]["Book-Title"])
+
+        return str(
+            matched.iloc[0]["Book-Title"]
+        )
 
     return str(isbn)
 
 
-# ==========================================
-# COMMON FILTER FUNCTION
-# ==========================================
+# ==================================================
+# 11. COMMON FILTER FUNCTION
+# ==================================================
 
 def apply_filters(
     recommendations,
     genre,
     min_rating,
     age_group,
-    number_of_books,
     minimum_rating_count=0
 ):
 
@@ -350,7 +415,7 @@ def apply_filters(
             result["Genre"] == genre
         ]
 
-    # Minimum average rating
+    # Minimum overall rating
     result = result[
         result["Average_Rating"] >= min_rating
     ]
@@ -388,9 +453,9 @@ def apply_filters(
     return result
 
 
-# ==========================================
-# POPULAR RECOMMENDATIONS
-# ==========================================
+# ==================================================
+# 12. POPULAR RECOMMENDATIONS
+# ==================================================
 
 def popular_recommendations(
     genre,
@@ -404,10 +469,10 @@ def popular_recommendations(
         genre,
         min_rating,
         age_group,
-        number_of_books,
         minimum_rating_count=MIN_POPULAR_RATINGS
     )
 
+    # Rank using weighted rating
     recommendations = recommendations.sort_values(
         by=[
             "Weighted_Rating",
@@ -421,9 +486,9 @@ def popular_recommendations(
     ).reset_index(drop=True)
 
 
-# ==========================================
-# PERSONALIZED RECOMMENDATIONS
-# ==========================================
+# ==================================================
+# 13. PERSONALIZED RECOMMENDATIONS
+# ==================================================
 
 def recommend_books(
     favourite_isbns,
@@ -440,7 +505,7 @@ def recommend_books(
 
     scores = {}
 
-    # Find similar books for every favourite
+    # Find similar books
     for isbn in selected_isbns:
 
         if isbn not in book_to_idx:
@@ -466,7 +531,6 @@ def recommend_books(
             if similar_isbn is None:
                 continue
 
-            # Exclude selected favourite books
             if similar_isbn in selected_isbns:
                 continue
 
@@ -499,17 +563,16 @@ def recommend_books(
         how="inner"
     )
 
-    # Apply the same user-selected filters
+    # Apply common filters
     recommendations = apply_filters(
         recommendations,
         genre,
         min_rating,
         age_group,
-        number_of_books,
         minimum_rating_count=MIN_PERSONALIZED_RATINGS
     )
 
-    # Sort by similarity first
+    # Similarity-based ranking
     recommendations = recommendations.sort_values(
         by=[
             "Similarity_Score",
@@ -523,9 +586,9 @@ def recommend_books(
     ).reset_index(drop=True)
 
 
-# ==========================================
-# DISPLAY RECOMMENDATIONS
-# ==========================================
+# ==================================================
+# 14. DISPLAY RECOMMENDATIONS
+# ==================================================
 
 def display_recommendations(recommendations):
 
@@ -533,7 +596,7 @@ def display_recommendations(recommendations):
 
         st.warning(
             "No books found for your selected preferences. "
-            "Try changing the filters or selecting different books."
+            "Try changing the filters or choosing other favourite books."
         )
 
         return
@@ -547,6 +610,7 @@ def display_recommendations(recommendations):
         col1, col2 = st.columns([1, 4])
 
         with col1:
+
             display_book_cover(book)
 
         with col2:
@@ -582,9 +646,9 @@ def display_recommendations(recommendations):
         st.divider()
 
 
-# ==========================================
-# APP HEADER
-# ==========================================
+# ==================================================
+# 15. APPLICATION HEADER
+# ==================================================
 
 st.title("📚 Book Recommendation System")
 
@@ -596,9 +660,10 @@ st.write(
 st.divider()
 
 
-# ==========================================
-# SECTION 1: PREFERENCES
-# ==========================================
+# ==================================================
+# 16. USER PREFERENCES
+# Always visible in both modes
+# ==================================================
 
 st.subheader("⚙️ Choose Your Preferences")
 
@@ -606,13 +671,14 @@ filter_col1, filter_col2 = st.columns(2)
 
 with filter_col1:
 
-    genre_options = [
-        "All Genres"
-    ] + sorted(
-        books_metadata["Genre"]
-        .dropna()
-        .unique()
-        .tolist()
+    genre_options = (
+        ["All Genres"]
+        + sorted(
+            books_metadata["Genre"]
+            .dropna()
+            .unique()
+            .tolist()
+        )
     )
 
     genre = st.selectbox(
@@ -627,6 +693,7 @@ with filter_col1:
         value=6.0,
         step=0.5
     )
+
 
 with filter_col2:
 
@@ -656,9 +723,9 @@ with filter_col2:
 st.divider()
 
 
-# ==========================================
-# SECTION 2: SEARCH BOOKS OR AUTHORS
-# ==========================================
+# ==================================================
+# 17. SEARCH BOOKS AND AUTHORS
+# ==================================================
 
 st.subheader("🔍 Find Favourite Books")
 
@@ -671,6 +738,7 @@ search_query = st.text_input(
     "Search by book title or author",
     placeholder="Example: Harry Potter or J. K. Rowling"
 )
+
 
 if search_query.strip():
 
@@ -753,9 +821,9 @@ if search_query.strip():
                 )
 
 
-# ==========================================
-# SECTION 3: SELECTED FAVOURITES
-# ==========================================
+# ==================================================
+# 18. SELECTED FAVOURITE BOOKS
+# ==================================================
 
 st.subheader("❤️ Your Favourite Books")
 
@@ -766,6 +834,7 @@ if st.session_state.selected_books:
         col1, col2 = st.columns([5, 1])
 
         with col1:
+
             st.write(
                 "📖 " + get_book_title(isbn)
             )
@@ -803,9 +872,9 @@ else:
 st.divider()
 
 
-# ==========================================
-# SECTION 4: RECOMMENDATION BUTTON
-# ==========================================
+# ==================================================
+# 19. RECOMMENDATION BUTTON
+# ==================================================
 
 if st.button(
     "🎯 Recommend Books",
@@ -841,24 +910,28 @@ if st.button(
         )
 
 
-# ==========================================
-# SECTION 5: RESULTS
-# ==========================================
+# ==================================================
+# 20. RESULTS
+# ==================================================
 
 if st.session_state.recommendations is not None:
 
     if st.session_state.recommendation_mode == "personalized":
 
-        st.subheader("📚 Personalized Recommendations")
+        st.subheader(
+            "📚 Personalized Recommendations"
+        )
 
         st.caption(
-            "Based on your selected favourite books "
-            "using Item-Based Collaborative Filtering."
+            "Based on your favourite books using "
+            "Item-Based Collaborative Filtering."
         )
 
     else:
 
-        st.subheader("🔥 Popular Book Recommendations")
+        st.subheader(
+            "🔥 Popular Book Recommendations"
+        )
 
         st.caption(
             "Popular and highly rated books based on your preferences."
@@ -869,18 +942,18 @@ if st.session_state.recommendations is not None:
     )
 
 
-# ==========================================
-# FOOTER
-# ==========================================
+# ==================================================
+# 21. FOOTER
+# ==================================================
 
 st.divider()
 
 st.markdown(
     """
     <div style="
-        text-align: center;
-        padding: 20px 10px;
-        color: gray;
+        text-align:center;
+        padding:20px 10px;
+        color:gray;
     ">
         <h3>📚 Book Recommendation System</h3>
         <p>Powered by Item-Based Collaborative Filtering</p>
