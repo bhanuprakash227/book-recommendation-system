@@ -4,7 +4,10 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import joblib
+import requests
 
+from io import BytesIO
+from PIL import Image
 from huggingface_hub import hf_hub_download
 
 
@@ -20,6 +23,14 @@ st.set_page_config(
 
 
 # ==========================================
+# CONSTANTS
+# ==========================================
+
+MIN_POPULAR_RATINGS = 10
+MIN_PERSONALIZED_RATINGS = 5
+
+
+# ==========================================
 # LOAD MODEL
 # ==========================================
 
@@ -32,9 +43,7 @@ def load_model():
         repo_type="model"
     )
 
-    data = joblib.load(model_path)
-
-    return data
+    return joblib.load(model_path)
 
 
 try:
@@ -47,7 +56,7 @@ except Exception as e:
 
 
 # ==========================================
-# LOAD MODEL DATA
+# MODEL DATA
 # ==========================================
 
 book_to_idx = {
@@ -66,7 +75,6 @@ item_distances = data["item_distances"]
 books_metadata = data["books_metadata"].copy()
 age_book_stats = data["age_book_stats"].copy()
 
-# Normalize ISBN values
 books_metadata["ISBN"] = (
     books_metadata["ISBN"].astype(str).str.strip()
 )
@@ -75,26 +83,133 @@ age_book_stats["ISBN"] = (
     age_book_stats["ISBN"].astype(str).str.strip()
 )
 
-# Ensure numerical columns are numeric
+books_metadata = books_metadata.drop_duplicates(
+    subset=["ISBN"]
+)
+
+# Numeric columns
 for column in ["Average_Rating", "Rating_Count"]:
+
     books_metadata[column] = pd.to_numeric(
-        books_metadata[column], errors="coerce"
+        books_metadata[column],
+        errors="coerce"
+    ).fillna(0)
+
+
+# ==========================================
+# IMPROVED GENRE CLASSIFICATION
+# ==========================================
+
+def classify_genre(title):
+
+    title = str(title).lower()
+
+    genre_keywords = {
+
+        "Science Fiction": [
+            "science fiction", "sci-fi", "space",
+            "alien", "galaxy", "robot", "android",
+            "time travel", "star trek", "star wars",
+            "mars", "future", "cyberpunk"
+        ],
+
+        "Fantasy": [
+            "fantasy", "dragon", "wizard", "magic",
+            "witch", "kingdom", "fairy", "myth",
+            "tolkien", "harry potter"
+        ],
+
+        "Romance": [
+            "romance", "love story", "lover",
+            "romantic", "heart"
+        ],
+
+        "Mystery": [
+            "mystery", "detective", "murder",
+            "crime", "sherlock", "thriller"
+        ],
+
+        "Horror": [
+            "horror", "ghost", "vampire",
+            "haunted", "zombie", "terror"
+        ],
+
+        "History": [
+            "history", "historical", "war",
+            "civilization", "biography"
+        ],
+
+        "Self Help": [
+            "self-help", "self help", "success",
+            "motivation", "personal growth",
+            "positive thinking", "habits"
+        ],
+
+        "Children": [
+            "children", "childrens", "bedtime",
+            "picture book", "kids"
+        ],
+
+        "Education": [
+            "textbook", "mathematics", "physics",
+            "chemistry", "programming", "computer",
+            "engineering", "science"
+        ]
+    }
+
+    for genre, keywords in genre_keywords.items():
+
+        if any(keyword in title for keyword in keywords):
+            return genre
+
+    return "Other"
+
+
+books_metadata["Genre"] = (
+    books_metadata["Book-Title"].apply(classify_genre)
+)
+
+
+# ==========================================
+# WEIGHTED RATING
+# ==========================================
+
+# Bayesian weighted rating:
+# Prevents books with very few ratings from
+# dominating the recommendations.
+
+global_mean = books_metadata.loc[
+    books_metadata["Rating_Count"] > 0,
+    "Average_Rating"
+].mean()
+
+if pd.isna(global_mean):
+    global_mean = 0
+
+m = 10
+
+books_metadata["Weighted_Rating"] = (
+    (
+        books_metadata["Rating_Count"]
+        / (books_metadata["Rating_Count"] + m)
     )
-
-books_metadata["Average_Rating"] = (
-    books_metadata["Average_Rating"].fillna(0)
+    * books_metadata["Average_Rating"]
+    +
+    (
+        m / (books_metadata["Rating_Count"] + m)
+    )
+    * global_mean
 )
 
-books_metadata["Rating_Count"] = (
-    books_metadata["Rating_Count"].fillna(0)
-)
 
-# Only books present in the Item-KNN model can be used
+# ==========================================
+# SEARCHABLE BOOKS
+# ==========================================
+
 searchable_books = books_metadata[
     books_metadata["ISBN"].isin(book_to_idx.keys())
 ].copy()
 
-# Remove duplicate ISBN entries
 searchable_books = searchable_books.drop_duplicates(
     subset=["ISBN"]
 )
@@ -107,9 +222,93 @@ searchable_books = searchable_books.drop_duplicates(
 if "selected_books" not in st.session_state:
     st.session_state.selected_books = []
 
+if "recommendations" not in st.session_state:
+    st.session_state.recommendations = None
+
+if "recommendation_mode" not in st.session_state:
+    st.session_state.recommendation_mode = None
+
 
 # ==========================================
-# HELPER FUNCTIONS
+# BOOK COVER IMAGE LOADER
+# ==========================================
+
+@st.cache_data(show_spinner=False, ttl=86400)
+def fetch_book_image(url):
+
+    if not url or not isinstance(url, str):
+        return None
+
+    try:
+
+        response = requests.get(
+            url,
+            timeout=8,
+            headers={
+                "User-Agent": "Mozilla/5.0"
+            }
+        )
+
+        response.raise_for_status()
+
+        image = Image.open(
+            BytesIO(response.content)
+        ).convert("RGB")
+
+        return image
+
+    except Exception:
+        return None
+
+
+def display_book_cover(book):
+
+    # Try medium, large, then small cover
+    image_columns = [
+        "Image-URL-M",
+        "Image-URL-L",
+        "Image-URL-S"
+    ]
+
+    for column in image_columns:
+
+        url = book.get(column)
+
+        if pd.notna(url):
+
+            image = fetch_book_image(str(url))
+
+            if image is not None:
+
+                st.image(
+                    image,
+                    width=140
+                )
+
+                return
+
+    st.markdown(
+        """
+        <div style="
+            width:140px;
+            height:190px;
+            border:1px solid #888;
+            border-radius:8px;
+            display:flex;
+            align-items:center;
+            justify-content:center;
+            text-align:center;
+            padding:10px;
+        ">
+            📕<br>Cover image unavailable
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+# ==========================================
+# HELPER FUNCTION
 # ==========================================
 
 def get_book_title(isbn):
@@ -124,23 +323,34 @@ def get_book_title(isbn):
     return str(isbn)
 
 
+# ==========================================
+# COMMON FILTER FUNCTION
+# ==========================================
+
 def apply_filters(
     recommendations,
     genre,
     min_rating,
     age_group,
-    number_of_books
+    number_of_books,
+    minimum_rating_count=0
 ):
 
     result = recommendations.copy()
 
+    # Minimum rating count
+    result = result[
+        result["Rating_Count"] >= minimum_rating_count
+    ]
+
     # Genre filter
-    if genre != "All Genres" and "Genre" in result.columns:
+    if genre != "All Genres":
+
         result = result[
-            result["Genre"].fillna("Unknown") == genre
+            result["Genre"] == genre
         ]
 
-    # Minimum overall rating filter
+    # Minimum average rating
     result = result[
         result["Average_Rating"] >= min_rating
     ]
@@ -150,7 +360,9 @@ def apply_filters(
 
         age_data = age_book_stats[
             age_book_stats["Age_Group"] == age_group
-        ][["ISBN", "Age_Average_Rating", "Age_Rating_Count"]]
+        ][
+            ["ISBN", "Age_Average_Rating", "Age_Rating_Count"]
+        ]
 
         result = result.merge(
             age_data,
@@ -158,137 +370,26 @@ def apply_filters(
             how="left"
         )
 
-        # Use age-group rating when available.
-        # Otherwise retain the overall rating as fallback.
-        result["Display_Rating"] = result[
-            "Age_Average_Rating"
-        ].fillna(result["Average_Rating"])
+        result["Display_Rating"] = (
+            result["Age_Average_Rating"]
+            .fillna(result["Average_Rating"])
+        )
 
-        result["Sort_Rating"] = result["Display_Rating"]
-
-        result = result.sort_values(
-            by=["Sort_Rating", "Rating_Count"],
-            ascending=False
+        result["Age_Rating_Count"] = (
+            result["Age_Rating_Count"].fillna(0)
         )
 
     else:
 
-        result["Display_Rating"] = result["Average_Rating"]
-
-        result = result.sort_values(
-            by=["Average_Rating", "Rating_Count"],
-            ascending=False
+        result["Display_Rating"] = (
+            result["Average_Rating"]
         )
 
-    # Remove helper columns
-    result = result.drop(
-        columns=["Sort_Rating"],
-        errors="ignore"
-    )
-
-    # Return requested number of books
-    return result.head(number_of_books).reset_index(drop=True)
+    return result
 
 
 # ==========================================
-# PERSONALIZED RECOMMENDATION FUNCTION
-# ==========================================
-
-def recommend_books(
-    favourite_isbns,
-    genre,
-    min_rating,
-    age_group,
-    number_of_books
-):
-
-    scores = {}
-
-    selected_isbns = {
-        str(isbn).strip() for isbn in favourite_isbns
-    }
-
-    # Find similar books for every selected favourite
-    for isbn in selected_isbns:
-
-        if isbn not in book_to_idx:
-            continue
-
-        book_index = book_to_idx[isbn]
-
-        if book_index >= len(item_indices):
-            continue
-
-        neighbors = item_indices[book_index]
-        distances = item_distances[book_index]
-
-        for neighbor_index, distance in zip(
-            neighbors, distances
-        ):
-
-            similar_isbn = idx_to_book.get(
-                int(neighbor_index)
-            )
-
-            if similar_isbn is None:
-                continue
-
-            # Do not recommend selected favourite books
-            if similar_isbn in selected_isbns:
-                continue
-
-            similarity = max(0, 1 - float(distance))
-
-            scores[similar_isbn] = (
-                scores.get(similar_isbn, 0) + similarity
-            )
-
-    if not scores:
-        return pd.DataFrame()
-
-    # Convert recommendation scores into a DataFrame
-    score_df = pd.DataFrame(
-        [
-            {"ISBN": isbn, "Similarity_Score": score}
-            for isbn, score in scores.items()
-        ]
-    )
-
-    # Attach book details
-    recommendations = score_df.merge(
-        books_metadata,
-        on="ISBN",
-        how="inner"
-    )
-
-    # Average similarity across selected books
-    recommendations["Similarity_Score"] = (
-        recommendations["Similarity_Score"]
-        / max(len(selected_isbns), 1)
-    )
-
-    # Apply common filters
-    recommendations = apply_filters(
-        recommendations,
-        genre,
-        min_rating,
-        age_group,
-        number_of_books
-    )
-
-    # Rank primarily by similarity, then rating
-    recommendations = recommendations.sort_values(
-        by=["Similarity_Score", "Display_Rating"],
-        ascending=False
-    )
-
-    return recommendations.head(
-        number_of_books
-    ).reset_index(drop=True)
-
-
-# ==========================================
-# POPULAR RECOMMENDATION FUNCTION
+# POPULAR RECOMMENDATIONS
 # ==========================================
 
 def popular_recommendations(
@@ -303,14 +404,127 @@ def popular_recommendations(
         genre,
         min_rating,
         age_group,
-        number_of_books
+        number_of_books,
+        minimum_rating_count=MIN_POPULAR_RATINGS
     )
 
-    return recommendations
+    recommendations = recommendations.sort_values(
+        by=[
+            "Weighted_Rating",
+            "Rating_Count"
+        ],
+        ascending=False
+    )
+
+    return recommendations.head(
+        number_of_books
+    ).reset_index(drop=True)
 
 
 # ==========================================
-# DISPLAY BOOK RECOMMENDATIONS
+# PERSONALIZED RECOMMENDATIONS
+# ==========================================
+
+def recommend_books(
+    favourite_isbns,
+    genre,
+    min_rating,
+    age_group,
+    number_of_books
+):
+
+    selected_isbns = {
+        str(isbn).strip()
+        for isbn in favourite_isbns
+    }
+
+    scores = {}
+
+    # Find similar books for every favourite
+    for isbn in selected_isbns:
+
+        if isbn not in book_to_idx:
+            continue
+
+        book_index = book_to_idx[isbn]
+
+        if book_index >= len(item_indices):
+            continue
+
+        neighbors = item_indices[book_index]
+        distances = item_distances[book_index]
+
+        for neighbor_index, distance in zip(
+            neighbors,
+            distances
+        ):
+
+            similar_isbn = idx_to_book.get(
+                int(neighbor_index)
+            )
+
+            if similar_isbn is None:
+                continue
+
+            # Exclude selected favourite books
+            if similar_isbn in selected_isbns:
+                continue
+
+            similarity = max(
+                0,
+                1 - float(distance)
+            )
+
+            scores[similar_isbn] = (
+                scores.get(similar_isbn, 0)
+                + similarity
+            )
+
+    if not scores:
+        return pd.DataFrame()
+
+    score_df = pd.DataFrame(
+        [
+            {
+                "ISBN": isbn,
+                "Similarity_Score": score
+            }
+            for isbn, score in scores.items()
+        ]
+    )
+
+    recommendations = score_df.merge(
+        books_metadata,
+        on="ISBN",
+        how="inner"
+    )
+
+    # Apply the same user-selected filters
+    recommendations = apply_filters(
+        recommendations,
+        genre,
+        min_rating,
+        age_group,
+        number_of_books,
+        minimum_rating_count=MIN_PERSONALIZED_RATINGS
+    )
+
+    # Sort by similarity first
+    recommendations = recommendations.sort_values(
+        by=[
+            "Similarity_Score",
+            "Weighted_Rating"
+        ],
+        ascending=False
+    )
+
+    return recommendations.head(
+        number_of_books
+    ).reset_index(drop=True)
+
+
+# ==========================================
+# DISPLAY RECOMMENDATIONS
 # ==========================================
 
 def display_recommendations(recommendations):
@@ -318,9 +532,10 @@ def display_recommendations(recommendations):
     if recommendations.empty:
 
         st.warning(
-            "No books found for these preferences. "
-            "Try lowering the minimum rating or changing the filters."
+            "No books found for your selected preferences. "
+            "Try changing the filters or selecting different books."
         )
+
         return
 
     st.success(
@@ -332,19 +547,7 @@ def display_recommendations(recommendations):
         col1, col2 = st.columns([1, 4])
 
         with col1:
-
-            image_url = book.get("Image-URL-M")
-
-            if pd.notna(image_url) and str(image_url).strip():
-                try:
-                    st.image(
-                        image_url,
-                        width=130
-                    )
-                except Exception:
-                    st.caption("Cover image unavailable")
-            else:
-                st.caption("Cover image unavailable")
+            display_book_cover(book)
 
         with col2:
 
@@ -353,7 +556,8 @@ def display_recommendations(recommendations):
             )
 
             st.write(
-                f"**Author:** {book.get('Book-Author', 'Unknown')}"
+                f"**Author:** "
+                f"{book.get('Book-Author', 'Unknown')}"
             )
 
             rating = book.get(
@@ -361,7 +565,9 @@ def display_recommendations(recommendations):
                 book.get("Average_Rating", 0)
             )
 
-            st.write(f"**Average Rating:** {rating:.2f}/10")
+            st.write(
+                f"**Average Rating:** {rating:.2f}/10"
+            )
 
             st.write(
                 f"**Total Ratings:** "
@@ -369,7 +575,8 @@ def display_recommendations(recommendations):
             )
 
             st.write(
-                f"**Genre:** {book.get('Genre', 'Unknown')}"
+                f"**Genre:** "
+                f"{book.get('Genre', 'Other')}"
             )
 
         st.divider()
@@ -390,8 +597,7 @@ st.divider()
 
 
 # ==========================================
-# SECTION 1: FILTERS
-# Always visible in both modes
+# SECTION 1: PREFERENCES
 # ==========================================
 
 st.subheader("⚙️ Choose Your Preferences")
@@ -400,10 +606,11 @@ filter_col1, filter_col2 = st.columns(2)
 
 with filter_col1:
 
-    genre_options = ["All Genres"] + sorted(
+    genre_options = [
+        "All Genres"
+    ] + sorted(
         books_metadata["Genre"]
         .dropna()
-        .astype(str)
         .unique()
         .tolist()
     )
@@ -442,8 +649,7 @@ with filter_col2:
         "📚 Number of Recommendations",
         min_value=5,
         max_value=20,
-        value=10,
-        step=1
+        value=10
     )
 
 
@@ -451,14 +657,14 @@ st.divider()
 
 
 # ==========================================
-# SECTION 2: SEARCH AND FAVOURITE BOOKS
+# SECTION 2: SEARCH BOOKS OR AUTHORS
 # ==========================================
 
 st.subheader("🔍 Find Favourite Books")
 
 st.caption(
     "Search by book title or author. "
-    "Adding favourites is optional."
+    "Adding favourite books is optional."
 )
 
 search_query = st.text_input(
@@ -474,23 +680,35 @@ if search_query.strip():
         searchable_books["Book-Title"]
         .fillna("")
         .astype(str)
-        .str.contains(query, case=False, regex=False)
+        .str.contains(
+            query,
+            case=False,
+            regex=False
+        )
     ]
 
     author_matches = searchable_books[
         searchable_books["Book-Author"]
         .fillna("")
         .astype(str)
-        .str.contains(query, case=False, regex=False)
+        .str.contains(
+            query,
+            case=False,
+            regex=False
+        )
     ]
 
     search_results = pd.concat(
         [title_matches, author_matches]
-    ).drop_duplicates(subset=["ISBN"]).head(50)
+    ).drop_duplicates(
+        subset=["ISBN"]
+    ).head(50)
 
     if search_results.empty:
 
-        st.info("No matching books found. Try another title or author.")
+        st.info(
+            "No matching books found. Try another search."
+        )
 
     else:
 
@@ -520,17 +738,23 @@ if search_query.strip():
                     selected_isbn
                 )
 
-                st.success("Book added to your favourites!")
+                st.session_state.recommendations = None
+
+                st.success(
+                    "Book added to your favourites!"
+                )
 
                 st.rerun()
 
             else:
 
-                st.warning("This book is already in your favourites.")
+                st.warning(
+                    "This book is already in your favourites."
+                )
 
 
 # ==========================================
-# DISPLAY SELECTED FAVOURITES
+# SECTION 3: SELECTED FAVOURITES
 # ==========================================
 
 st.subheader("❤️ Your Favourite Books")
@@ -542,7 +766,9 @@ if st.session_state.selected_books:
         col1, col2 = st.columns([5, 1])
 
         with col1:
-            st.write("📖 " + get_book_title(isbn))
+            st.write(
+                "📖 " + get_book_title(isbn)
+            )
 
         with col2:
 
@@ -551,19 +777,26 @@ if st.session_state.selected_books:
                 key=f"remove_{isbn}"
             ):
 
-                st.session_state.selected_books.remove(isbn)
+                st.session_state.selected_books.remove(
+                    isbn
+                )
+
+                st.session_state.recommendations = None
+
                 st.rerun()
 
     if st.button("🗑️ Clear All Favourite Books"):
 
         st.session_state.selected_books = []
+        st.session_state.recommendations = None
+
         st.rerun()
 
 else:
 
     st.info(
         "No favourite books selected. "
-        "You can still get popular recommendations below."
+        "You can still get popular recommendations."
     )
 
 
@@ -571,7 +804,7 @@ st.divider()
 
 
 # ==========================================
-# SECTION 3: RECOMMENDATION BUTTON
+# SECTION 4: RECOMMENDATION BUTTON
 # ==========================================
 
 if st.button(
@@ -582,9 +815,11 @@ if st.button(
 
     if st.session_state.selected_books:
 
-        st.subheader("📚 Personalized Recommendations")
+        st.session_state.recommendation_mode = (
+            "personalized"
+        )
 
-        recommendations = recommend_books(
+        st.session_state.recommendations = recommend_books(
             st.session_state.selected_books,
             genre,
             min_rating,
@@ -592,29 +827,46 @@ if st.button(
             number_of_books
         )
 
-        if recommendations.empty:
+    else:
 
-            st.warning(
-                "No similar books matched your filters. "
-                "Try changing the filters or selecting different favourites."
+        st.session_state.recommendation_mode = "popular"
+
+        st.session_state.recommendations = (
+            popular_recommendations(
+                genre,
+                min_rating,
+                age_group,
+                number_of_books
             )
+        )
 
-        else:
 
-            display_recommendations(recommendations)
+# ==========================================
+# SECTION 5: RESULTS
+# ==========================================
+
+if st.session_state.recommendations is not None:
+
+    if st.session_state.recommendation_mode == "personalized":
+
+        st.subheader("📚 Personalized Recommendations")
+
+        st.caption(
+            "Based on your selected favourite books "
+            "using Item-Based Collaborative Filtering."
+        )
 
     else:
 
         st.subheader("🔥 Popular Book Recommendations")
 
-        recommendations = popular_recommendations(
-            genre,
-            min_rating,
-            age_group,
-            number_of_books
+        st.caption(
+            "Popular and highly rated books based on your preferences."
         )
 
-        display_recommendations(recommendations)
+    display_recommendations(
+        st.session_state.recommendations
+    )
 
 
 # ==========================================
@@ -625,8 +877,12 @@ st.divider()
 
 st.markdown(
     """
-    <div style="text-align: center; padding: 15px 0;">
-        <h4>📚 Book Recommendation System</h4>
+    <div style="
+        text-align: center;
+        padding: 20px 10px;
+        color: gray;
+    ">
+        <h3>📚 Book Recommendation System</h3>
         <p>Powered by Item-Based Collaborative Filtering</p>
         <p>Discover books that match your interests.</p>
     </div>
